@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.GitHub.Repositories" Version="11.0.1468" />
+        <PackageReference Include="Soenneker.GitHub.Repositories" Version="11.0.1470" />
     </ItemGroup>
 </Project>
