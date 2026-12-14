@@ -104,8 +104,9 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
     {
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken)
                                                                    .NoSync();
-        return await GetLatestRuns(owner, repo, sha, client, cancellationToken)
-            .NoSync();
+        var runs = new List<CheckRun>();
+        await GetLatestRuns(owner, repo, sha, client, cancellationToken, runs).NoSync();
+        return runs;
     }
 
     /// <summary>
@@ -121,9 +122,8 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
             return true; // hard failure – we’re done
 
         // b) always inspect latest check‑runs
-        List<CheckRun> runs = await GetLatestRuns(owner, repo, sha, client, cancellationToken)
-            .NoSync();
-        return runs.Any(r => r.Conclusion.HasValue && _badConclusions.Contains(r.Conclusion.Value));
+        var result = await GetLatestRuns(owner, repo, sha, client, cancellationToken).NoSync();
+        return result.Failed;
     }
 
     /// <summary>
@@ -147,18 +147,17 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
     /// Retrieves the *latest* completed check‑runs (one per suite) for the commit.
     /// This is typically a single page.
     /// </summary>
-    private static async ValueTask<List<CheckRun>> GetLatestRuns(string owner, string repo, string sha, GitHubOpenApiClient client,
-        CancellationToken cancellationToken = default)
+    private static async ValueTask<(bool Failed, bool HasRuns)> GetLatestRuns(string owner, string repo, string sha, GitHubOpenApiClient client,
+        CancellationToken cancellationToken, List<CheckRun>? destination = null)
     {
         const int pageSize = 100;
-        var allRuns = new List<CheckRun>();
+        bool any = false;
         var page = 1;
 
+        var endpoint = client.Repos[owner][repo].Commits[sha].CheckRuns;
         while (true)
         {
-            ChecksListForRef200Response? resp = await client.Repos[owner][repo]
-                                                     .Commits[sha]
-                                                     .CheckRuns.GetAsync(cfg =>
+            ChecksListForRef200Response? resp = await endpoint.GetAsync(cfg =>
                                                      {
                                                          cfg.QueryParameters.PerPage = pageSize;
                                                          cfg.QueryParameters.Page = page;
@@ -167,21 +166,18 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
                                                      }, cancellationToken)
                                                      .NoSync();
 
-            if (resp?.CheckRuns is { Count: > 0 })
-                allRuns.AddRange(resp.CheckRuns);
+            if (resp?.CheckRuns is not { Count: > 0 } runs) break;
+            any = true;
+            destination?.AddRange(runs);
+            foreach (CheckRun run in runs)
+                if (run.Conclusion.HasValue && _badConclusions.Contains(run.Conclusion.Value))
+                    return (true, true);
 
-            // Early‑out when the page has less than the page size (no more data)
-            if (resp?.CheckRuns is null || resp.CheckRuns.Count < pageSize)
-                break;
-
-            // Also early‑out when we already found a failing run to save API calls
-            if (resp?.CheckRuns?.Any(r => r.Conclusion.HasValue && _badConclusions.Contains(r.Conclusion.Value)) == true)
-                break;
-
+            if (runs.Count < pageSize) break;
             page++;
         }
 
-        return allRuns;
+        return (false, any);
     }
 
     private async ValueTask<(bool failed, bool hadAnyRuns)> HasCommitFailureWithAny(string owner, string repo, string sha, GitHubOpenApiClient client,
@@ -195,12 +191,7 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
             return (true, true); // we already know it failed and had CI
 
         // --- check‑runs --------------------------------------------------------
-        List<CheckRun> runs = await GetLatestRuns(owner, repo, sha, client, cancellationToken)
-            .NoSync();
-
-        bool runsFailed = runs.Any(r => r.Conclusion.HasValue && _badConclusions.Contains(r.Conclusion.Value));
-        bool hadCheckRun = runs.Count > 0;
-
+        (bool runsFailed, bool hadCheckRun) = await GetLatestRuns(owner, repo, sha, client, cancellationToken).NoSync();
         return (runsFailed, hadStatuses || hadCheckRun);
     }
 
