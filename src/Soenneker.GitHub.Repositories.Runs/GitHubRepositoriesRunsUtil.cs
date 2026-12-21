@@ -4,12 +4,13 @@ using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Commits.Item;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Commits.Item.CheckRuns;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Repositories.Abstract;
 using Soenneker.GitHub.Repositories.Runs.Abstract;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -25,17 +26,6 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
     private readonly ILogger<GitHubRepositoriesRunsUtil> _logger;
     private readonly IGitHubOpenApiClientUtil _gitHubOpenApiClientUtil;
     private readonly IGitHubRepositoriesUtil _gitHubRepositoriesUtil;
-
-    /// <summary>
-    /// Conclusions that mark a run as failed for the purposes of merge‑gate logic.
-    /// </summary>
-    private static readonly HashSet<CheckRunConclusion> _badConclusions =
-    [
-        CheckRunConclusion.Failure,
-        CheckRunConclusion.TimedOut,
-        CheckRunConclusion.Cancelled,
-        CheckRunConclusion.ActionRequired
-    ];
 
     private static readonly HashSet<string> _badWorkflowRunConclusions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -105,7 +95,7 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken)
                                                                    .NoSync();
         var runs = new List<CheckRun>();
-        await GetLatestRuns(owner, repo, sha, client, cancellationToken, runs).NoSync();
+        await GetLatestRuns(client.Repos[owner][repo].Commits[sha], cancellationToken, runs).NoSync();
         return runs;
     }
 
@@ -115,26 +105,25 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
     private async ValueTask<bool> HasCommitFailure(string owner, string repo, string sha, GitHubOpenApiClient client, CancellationToken cancellationToken)
     {
         // a) legacy combined status roll‑up
-        (bool combinedFailed, _) = await GetCommitStatus(owner, repo, sha, client, cancellationToken)
+        var commit = client.Repos[owner][repo].Commits[sha];
+        (bool combinedFailed, _) = await GetCommitStatus(commit, cancellationToken)
             .NoSync();
 
         if (combinedFailed)
             return true; // hard failure – we’re done
 
         // b) always inspect latest check‑runs
-        var result = await GetLatestRuns(owner, repo, sha, client, cancellationToken).NoSync();
+        var result = await GetLatestRuns(commit, cancellationToken).NoSync();
         return result.Failed;
     }
 
     /// <summary>
     /// Fetches commit status once and returns both combined-failed and had-statuses to avoid duplicate API calls.
     /// </summary>
-    private static async ValueTask<(bool combinedFailed, bool hadStatuses)> GetCommitStatus(string owner, string repo, string sha, GitHubOpenApiClient client,
+    private static async ValueTask<(bool combinedFailed, bool hadStatuses)> GetCommitStatus(WithCommitShaItemRequestBuilder commit,
         CancellationToken ct)
     {
-        CombinedCommitStatus? status = await client.Repos[owner][repo]
-                                                   .Commits[sha]
-                                                   .Status.GetAsync(cancellationToken: ct)
+        CombinedCommitStatus? status = await commit.Status.GetAsync(cancellationToken: ct)
                                                    .NoSync();
 
         bool combinedFailed = status is { State: "failure" or "error" };
@@ -147,30 +136,32 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
     /// Retrieves the *latest* completed check‑runs (one per suite) for the commit.
     /// This is typically a single page.
     /// </summary>
-    private static async ValueTask<(bool Failed, bool HasRuns)> GetLatestRuns(string owner, string repo, string sha, GitHubOpenApiClient client,
+    private static async ValueTask<(bool Failed, bool HasRuns)> GetLatestRuns(WithCommitShaItemRequestBuilder commit,
         CancellationToken cancellationToken, List<CheckRun>? destination = null)
     {
         const int pageSize = 100;
         bool any = false;
         var page = 1;
 
-        var endpoint = client.Repos[owner][repo].Commits[sha].CheckRuns;
+        var endpoint = commit.CheckRuns;
+        Action<RequestConfiguration<CheckRunsRequestBuilder.CheckRunsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.PerPage = pageSize;
+            config.QueryParameters.Page = page;
+            config.QueryParameters.Filter = ChecksListForRefFilterParameter.Latest;
+            config.QueryParameters.Status = StatusEnum.Completed;
+        };
+
         while (true)
         {
-            ChecksListForRef200Response? resp = await endpoint.GetAsync(cfg =>
-                                                     {
-                                                         cfg.QueryParameters.PerPage = pageSize;
-                                                         cfg.QueryParameters.Page = page;
-                                                         cfg.QueryParameters.Filter = ChecksListForRefFilterParameter.Latest;
-                                                         cfg.QueryParameters.Status = StatusEnum.Completed;
-                                                     }, cancellationToken)
+            ChecksListForRef200Response? resp = await endpoint.GetAsync(configurePage, cancellationToken)
                                                      .NoSync();
 
             if (resp?.CheckRuns is not { Count: > 0 } runs) break;
             any = true;
             destination?.AddRange(runs);
             foreach (CheckRun run in runs)
-                if (run.Conclusion.HasValue && _badConclusions.Contains(run.Conclusion.Value))
+                if (run.Conclusion is CheckRunConclusion.Failure or CheckRunConclusion.TimedOut or CheckRunConclusion.Cancelled or CheckRunConclusion.ActionRequired)
                     return (true, true);
 
             if (runs.Count < pageSize) break;
@@ -184,14 +175,15 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
         CancellationToken cancellationToken)
     {
         // --- legacy statuses (single API call for both combined state and had-statuses) ---
-        (bool combinedFailed, bool hadStatuses) = await GetCommitStatus(owner, repo, sha, client, cancellationToken)
+        var commit = client.Repos[owner][repo].Commits[sha];
+        (bool combinedFailed, bool hadStatuses) = await GetCommitStatus(commit, cancellationToken)
             .NoSync();
 
         if (combinedFailed)
             return (true, true); // we already know it failed and had CI
 
         // --- check‑runs --------------------------------------------------------
-        (bool runsFailed, bool hadCheckRun) = await GetLatestRuns(owner, repo, sha, client, cancellationToken).NoSync();
+        (bool runsFailed, bool hadCheckRun) = await GetLatestRuns(commit, cancellationToken).NoSync();
         return (runsFailed, hadStatuses || hadCheckRun);
     }
 
@@ -257,7 +249,7 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
 
             results.Add(repo);
 
-            _logger.LogInformation("Repository with active workflow run found: {Owner}/{Repo}", owner, repo.Name);
+            GitHubRepositoriesRunsLog.Active(_logger, owner, repo.Name, null);
         }
 
         return results;
@@ -319,15 +311,14 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
             if (repo.Id is not null && !seenRepositoryIds.Add(repo.Id.Value))
                 continue;
 
-            _logger.LogInformation("Scanning latest {Workflow} run for {Owner}/{Repo}", workflowFileName, owner, repo.Name);
+            GitHubRepositoriesRunsLog.Scan(_logger, workflowFileName, owner, repo.Name, null);
 
             WorkflowRun? latestRun = await GetLatestCompletedWorkflowRun(owner, repo.Name, workflowFileName, client, cancellationToken)
                 .NoSync();
 
             bool isFailing = latestRun?.Conclusion is not null && _badWorkflowRunConclusions.Contains(latestRun.Conclusion);
 
-            _logger.LogInformation("Scanned latest {Workflow} run for {Owner}/{Repo}: conclusion={Conclusion}, failing={IsFailing}, url={Url}",
-                workflowFileName, owner, repo.Name, latestRun?.Conclusion ?? "none", isFailing, latestRun?.HtmlUrl);
+            GitHubRepositoriesRunsLog.Scanned(_logger, workflowFileName, owner, repo.Name, latestRun?.Conclusion ?? "none", isFailing, latestRun?.HtmlUrl, null);
 
             if (!isFailing)
                 continue;
@@ -370,15 +361,14 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
 
             if (repo.Name is not null && (repo.Id is null || seenRepositoryIds.Add(repo.Id.Value)))
             {
-                _logger.LogInformation("Scanning latest {Workflow} run for {Owner}/{Repo}", workflowFileName, owner, repo.Name);
+                GitHubRepositoriesRunsLog.Scan(_logger, workflowFileName, owner, repo.Name, null);
 
                 WorkflowRun? latestRun = await GetLatestCompletedWorkflowRun(owner, repo.Name, workflowFileName, client, cancellationToken)
                     .NoSync();
 
                 bool isFailing = latestRun?.Conclusion is not null && _badWorkflowRunConclusions.Contains(latestRun.Conclusion);
 
-                _logger.LogInformation("Scanned latest {Workflow} run for {Owner}/{Repo}: conclusion={Conclusion}, failing={IsFailing}, url={Url}",
-                    workflowFileName, owner, repo.Name, latestRun?.Conclusion ?? "none", isFailing, latestRun?.HtmlUrl);
+                GitHubRepositoriesRunsLog.Scanned(_logger, workflowFileName, owner, repo.Name, latestRun?.Conclusion ?? "none", isFailing, latestRun?.HtmlUrl, null);
 
                 if (isFailing)
                 {
@@ -408,7 +398,7 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
                                                                 }, cancellationToken)
                                                                 .NoSync();
 
-            return runsResponse?.WorkflowRuns?.FirstOrDefault();
+            return runsResponse?.WorkflowRuns is { Count: > 0 } runs ? runs[0] : null;
         }
         catch (Exception e) when (IsNotFound(e))
         {
@@ -424,8 +414,8 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken)
                                                                    .NoSync();
 
-        ActionsListWorkflowRunsForRepo200Response? inProgressResponse = await client.Repos[owner][repo]
-                                                          .Actions.Runs.GetAsync(cfg =>
+        var endpoint = client.Repos[owner][repo].Actions.Runs;
+        ActionsListWorkflowRunsForRepo200Response? inProgressResponse = await endpoint.GetAsync(cfg =>
                                                           {
                                                               cfg.QueryParameters.PerPage = 1;
                                                               cfg.QueryParameters.Status = WorkflowRunStatus.InProgress;
@@ -435,8 +425,7 @@ public sealed class GitHubRepositoriesRunsUtil : IGitHubRepositoriesRunsUtil
         if (inProgressResponse?.TotalCount is > 0)
             return true;
 
-        ActionsListWorkflowRunsForRepo200Response? queuedResponse = await client.Repos[owner][repo]
-            .Actions.Runs.GetAsync(cfg =>
+        ActionsListWorkflowRunsForRepo200Response? queuedResponse = await endpoint.GetAsync(cfg =>
             {
                 cfg.QueryParameters.PerPage = 1;
                 cfg.QueryParameters.Status = WorkflowRunStatus.Queued;
